@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""
+Phishing URL and Email Analyser
+--------------------------------
+A heuristic, offline, dependency-free tool for triaging suspicious URLs and
+.eml files. It does NOT contact any website, so it is safe to run on live
+phishing samples. Results are risk indicators, not proof: always confirm with
+a reputation service (VirusTotal, Google Safe Browsing, PhishTank) if unsure.
+
+Usage:
+    python phishing_analyzer.py url  "http://paypa1-secure-login.xyz/verify?id=1"
+    python phishing_analyzer.py email suspicious.eml
+    python phishing_analyzer.py email suspicious.eml --json
+"""
+
+import argparse
+import ipaddress
+import json
+import re
+import sys
+from email import message_from_binary_file, policy
+from email.utils import parseaddr
+from html.parser import HTMLParser
+from urllib.parse import urlparse, unquote
+
+# ----------------------------------------------------------------------------
+# Reference data
+# ----------------------------------------------------------------------------
+SUSPICIOUS_TLDS = {
+    "zip", "mov", "xyz", "top", "click", "link", "work", "support", "country",
+    "gq", "tk", "ml", "cf", "ga", "icu", "rest", "fit", "buzz", "cam", "monster",
+}
+
+SHORTENERS = {
+    "bit.ly", "tinyurl.com", "goo.gl", "t.co", "ow.ly", "is.gd", "buff.ly",
+    "rebrand.ly", "cutt.ly", "shorturl.at", "tiny.cc", "rb.gy",
+}
+
+PHISH_KEYWORDS = {
+    "login", "signin", "verify", "update", "secure", "account", "banking",
+    "confirm", "password", "wallet", "suspend", "unlock", "billing", "invoice",
+    "recover", "authenticate", "validation",
+}
+
+BRANDS = {
+    "paypal", "google", "microsoft", "apple", "amazon", "facebook", "netflix",
+    "instagram", "linkedin", "dropbox", "docusign", "binance", "coinbase",
+    "hdfcbank", "icicibank", "sbi", "paytm", "dhl", "fedex", "whatsapp",
+}
+
+# Legitimate registered domains for the brands above (used to avoid false hits)
+BRAND_DOMAINS = {
+    "paypal.com", "google.com", "microsoft.com", "apple.com", "amazon.com",
+    "facebook.com", "netflix.com", "instagram.com", "linkedin.com",
+    "dropbox.com", "docusign.com", "binance.com", "coinbase.com",
+    "hdfcbank.com", "icicibank.com", "sbi.co.in", "paytm.com", "dhl.com",
+    "fedex.com", "whatsapp.com",
+}
+
+URGENCY_PHRASES = [
+    "urgent", "immediately", "within 24 hours", "account will be suspended",
+    "account has been suspended", "verify your account", "confirm your identity",
+    "unusual activity", "security alert", "action required", "final notice",
+    "click here", "limited time", "your password will expire", "unauthorized",
+    "refund", "you have won", "gift card",
+]
+
+DANGEROUS_EXTENSIONS = {
+    ".exe", ".scr", ".bat", ".cmd", ".com", ".js", ".jse", ".vbs", ".vbe",
+    ".wsf", ".ps1", ".jar", ".msi", ".lnk", ".iso", ".img", ".hta", ".dll",
+    ".docm", ".xlsm", ".pptm", ".html", ".htm", ".svg", ".one",
+}
+
+TWO_PART_SUFFIXES = {
+    "co.uk", "co.in", "com.au", "co.jp", "com.br", "org.uk", "gov.in", "ac.in",
+    "net.in", "com.cn", "co.za", "co.nz",
+}
+
+URL_REGEX = re.compile(r"""https?://[^\s<>"')\]]+""", re.IGNORECASE)
+
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+def levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def registered_domain(host: str) -> str:
+    """Approximate eTLD+1 without needing the public suffix list."""
+    labels = host.lower().strip(".").split(".")
+    if len(labels) <= 2:
+        return ".".join(labels)
+    last_two = ".".join(labels[-2:])
+    if last_two in TWO_PART_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last_two
+
+
+def normalise_leet(s: str) -> str:
+    """Undo common character swaps (paypa1 -> paypal, g00gle -> google)."""
+    return s.translate(str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "@": "a", "$": "s"}))
+
+
+def verdict_for(score: int) -> str:
+    if score >= 60:
+        return "HIGH RISK - likely phishing"
+    if score >= 30:
+        return "SUSPICIOUS - treat with caution"
+    if score >= 10:
+        return "LOW RISK - a few minor indicators"
+    return "NO STRONG INDICATORS"
+
+
+class Report:
+    def __init__(self):
+        self.findings = []  # (points, message)
+
+    def add(self, points: int, message: str):
+        self.findings.append((points, message))
+
+    @property
+    def score(self) -> int:
+        return min(100, sum(p for p, _ in self.findings))
+
+    def to_dict(self) -> dict:
+        return {
+            "score": self.score,
+            "verdict": verdict_for(self.score),
+            "findings": [{"points": p, "detail": m} for p, m in self.findings],
+        }
+
+
+# ----------------------------------------------------------------------------
+# URL analysis
+# ----------------------------------------------------------------------------
+def analyse_url(url: str) -> dict:
+    r = Report()
+    raw = url.strip()
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+        raw = "http://" + raw
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    result = {"url": url, "host": host}
+
+    if not host:
+        r.add(40, "Could not parse a hostname from the URL")
+        result.update(r.to_dict())
+        return result
+
+    # Scheme
+    if parsed.scheme == "http":
+        r.add(10, "Uses plain HTTP (no encryption)")
+    elif parsed.scheme not in ("https", "http"):
+        r.add(20, f"Unusual URL scheme: {parsed.scheme}")
+
+    # IP address as host
+    try:
+        ipaddress.ip_address(host)
+        r.add(30, "Host is a raw IP address instead of a domain name")
+    except ValueError:
+        if re.fullmatch(r"(0x[0-9a-f]+|\d+)", host):
+            r.add(30, "Host looks like an encoded (decimal/hex) IP address")
+
+    # Credentials / @ trick
+    if parsed.username or "@" in parsed.netloc:
+        r.add(25, "URL contains '@' - everything before it is ignored by browsers (deception trick)")
+
+    # Punycode / non-ASCII (homograph attacks)
+    if "xn--" in host:
+        r.add(25, "Punycode (xn--) domain - may be a look-alike/homograph of a real brand")
+    if any(ord(c) > 127 for c in host):
+        r.add(25, "Hostname contains non-ASCII characters")
+
+    # Length / structure
+    if len(raw) > 100:
+        r.add(10, f"Very long URL ({len(raw)} characters)")
+    labels = host.split(".")
+    if len(labels) > 4:
+        r.add(12, f"Excessive subdomains ({len(labels) - 2} levels)")
+    if host.count("-") >= 3:
+        r.add(10, "Many hyphens in hostname")
+    if parsed.port and parsed.port not in (80, 443):
+        r.add(10, f"Non-standard port: {parsed.port}")
+    if re.search(r"%[0-9a-fA-F]{2}", raw) and len(re.findall(r"%[0-9a-fA-F]{2}", raw)) >= 5:
+        r.add(8, "Heavy percent-encoding in URL (possible obfuscation)")
+    if "//" in parsed.path:
+        r.add(5, "Double slash in path")
+
+    # TLD / shortener
+    tld = labels[-1]
+    reg = registered_domain(host)
+    if tld in SUSPICIOUS_TLDS:
+        r.add(15, f"Suspicious/abused top-level domain: .{tld}")
+    if reg in SHORTENERS or host in SHORTENERS:
+        r.add(15, "URL shortener hides the real destination")
+
+    # Keywords
+    haystack = (host + parsed.path + parsed.query).lower()
+    hits = sorted(k for k in PHISH_KEYWORDS if k in haystack)
+    if hits:
+        r.add(min(20, 6 * len(hits)), f"Phishing-style keywords: {', '.join(hits)}")
+
+    # Brand impersonation
+    sld = reg.split(".")[0]
+    for brand in BRANDS:
+        legit = any(reg == d for d in BRAND_DOMAINS if d.startswith(brand))
+        if legit:
+            continue
+        norm_sld = normalise_leet(sld)
+        if brand in host or brand in normalise_leet(host):
+            r.add(30, f"Brand '{brand}' (or a look-alike spelling) appears in hostname but the real domain is '{reg}'")
+            break
+        if norm_sld == brand or (len(brand) > 4 and levenshtein(norm_sld, brand) <= 1):
+            r.add(35, f"Domain '{reg}' looks like a typo-squat of '{brand}'")
+            break
+        if brand in parsed.path.lower() and not hits:
+            r.add(8, f"Brand '{brand}' mentioned in path of an unrelated domain")
+            break
+
+    # Redirect parameters
+    if re.search(r"[?&](url|redirect|next|goto|return|continue)=https?", unquote(raw), re.I):
+        r.add(15, "Open-redirect style parameter pointing to another URL")
+
+    result.update(r.to_dict())
+    return result
+
+
+# ----------------------------------------------------------------------------
+# Email analysis
+# ----------------------------------------------------------------------------
+class LinkExtractor(HTMLParser):
+    """Collects <a href> targets together with their visible text."""
+
+    def __init__(self):
+        super().__init__()
+        self.links = []  # (href, text)
+        self._href = None
+        self._text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._text = []
+
+    def handle_data(self, data):
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._href is not None:
+            self.links.append((self._href, "".join(self._text).strip()))
+            self._href = None
+
+
+def _domain_of(addr: str) -> str:
+    return addr.rsplit("@", 1)[-1].strip("<> ").lower() if "@" in addr else ""
+
+
+def analyse_email(path: str) -> dict:
+    with open(path, "rb") as fh:
+        msg = message_from_binary_file(fh, policy=policy.default)
+
+    r = Report()
+    result = {"file": path}
+
+    from_name, from_addr = parseaddr(str(msg.get("From", "")))
+    reply_to = parseaddr(str(msg.get("Reply-To", "")))[1]
+    return_path = parseaddr(str(msg.get("Return-Path", "")))[1]
+    subject = str(msg.get("Subject", ""))
+    from_dom = _domain_of(from_addr)
+    result.update({"from": from_addr, "display_name": from_name, "subject": subject})
+
+    # --- Sender checks -------------------------------------------------
+    if not from_addr:
+        r.add(20, "Missing or unparsable From address")
+    if reply_to and _domain_of(reply_to) != from_dom:
+        r.add(20, f"Reply-To domain ({_domain_of(reply_to)}) differs from From domain ({from_dom})")
+    if return_path and from_dom and registered_domain(_domain_of(return_path)) != registered_domain(from_dom):
+        r.add(10, f"Return-Path domain ({_domain_of(return_path)}) differs from From domain")
+
+    # Display-name spoofing: name contains a brand or an email address that isn't the real sender
+    name_l = from_name.lower()
+    for brand in BRANDS:
+        if brand in name_l and brand not in registered_domain(from_dom):
+            r.add(25, f"Display name mentions '{brand}' but email is from '{from_dom}'")
+            break
+    if "@" in from_name and _domain_of(from_name) != from_dom:
+        r.add(25, "Display name contains a different email address than the real sender")
+
+    if from_dom:
+        sld = normalise_leet(registered_domain(from_dom).split(".")[0])
+        for brand in BRANDS:
+            if sld == brand and registered_domain(from_dom) not in BRAND_DOMAINS:
+                r.add(30, f"Sender domain '{from_dom}' looks like a spoof of '{brand}'")
+                break
+
+    # --- Authentication headers ---------------------------------------
+    auth = " ".join(str(v) for v in msg.get_all("Authentication-Results", [])).lower()
+    rspf = " ".join(str(v) for v in msg.get_all("Received-SPF", [])).lower()
+    if not auth and not rspf:
+        r.add(10, "No SPF/DKIM/DMARC results present in headers (cannot verify sender)")
+    else:
+        for mech in ("spf", "dkim", "dmarc"):
+            m = re.search(rf"\b{mech}=(\w+)", auth)
+            status = m.group(1) if m else (re.match(r"\s*(\w+)", rspf).group(1) if mech == "spf" and rspf else None)
+            if status in ("fail", "softfail", "permerror", "temperror"):
+                r.add(20 if status == "fail" else 12, f"{mech.upper()} result: {status}")
+            elif status in ("none", "neutral"):
+                r.add(5, f"{mech.upper()} result: {status}")
+
+    # --- Subject / body language --------------------------------------
+    plain, html = "", ""
+    body_part = msg.get_body(preferencelist=("plain",))
+    if body_part:
+        plain = body_part.get_content()
+    body_part = msg.get_body(preferencelist=("html",))
+    if body_part:
+        html = body_part.get_content()
+    text = f"{subject}\n{plain}\n{re.sub(r'<[^>]+>', ' ', html)}".lower()
+
+    found = sorted(p for p in URGENCY_PHRASES if p in text)
+    if found:
+        r.add(min(25, 5 * len(found)), f"Urgency / social-engineering phrases: {', '.join(found)}")
+    if re.search(r"(password|otp|pin|cvv|ssn|aadhaar|card number)", text) and re.search(r"(send|reply|enter|provide|confirm)", text):
+        r.add(15, "Requests sensitive information (password/OTP/card details)")
+    if not plain and html and re.search(r"<img", html, re.I) and len(re.sub(r"<[^>]+>", "", html).strip()) < 50:
+        r.add(10, "Email is mostly images with little text (evades text filters)")
+    if re.search(r"<form", html, re.I):
+        r.add(25, "HTML form embedded in email (can harvest credentials directly)")
+
+    # --- Links ---------------------------------------------------------
+    extractor = LinkExtractor()
+    if html:
+        extractor.feed(html)
+    links = {h for h, _ in extractor.links if h} | set(URL_REGEX.findall(plain))
+    link_reports = []
+
+    for href, label in extractor.links:
+        if not href:
+            continue
+        shown = URL_REGEX.search(label)
+        if shown:
+            d_shown = registered_domain(urlparse(shown.group(0)).hostname or "")
+            d_real = registered_domain(urlparse(href).hostname or "")
+            if d_shown and d_real and d_shown != d_real:
+                r.add(30, f"Link text shows '{d_shown}' but actually goes to '{d_real}'")
+
+    for link in sorted(links):
+        if not link.lower().startswith(("http://", "https://")):
+            continue
+        lr = analyse_url(link)
+        link_reports.append({"url": link, "score": lr["score"], "verdict": lr["verdict"]})
+    if link_reports:
+        worst = max(link_reports, key=lambda x: x["score"])
+        if worst["score"] >= 30:
+            r.add(min(30, worst["score"] // 2), f"Contains risky link (score {worst['score']}): {worst['url'][:80]}")
+        if len(link_reports) > 10:
+            r.add(5, f"Unusually many links ({len(link_reports)})")
+
+    # --- Attachments ---------------------------------------------------
+    attachments = []
+    for part in msg.iter_attachments():
+        name = (part.get_filename() or "").lower()
+        if not name:
+            continue
+        attachments.append(name)
+        ext = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+        if re.search(r"\.(pdf|docx?|xlsx?|jpg|png|txt)\.(exe|scr|js|bat|vbs|lnk|cmd)$", name):
+            r.add(35, f"Double-extension attachment: {name}")
+        elif ext in DANGEROUS_EXTENSIONS:
+            r.add(25, f"Potentially dangerous attachment type: {name}")
+        elif ext in {".zip", ".rar", ".7z"}:
+            r.add(10, f"Archive attachment (can hide malware): {name}")
+
+    result.update(r.to_dict())
+    result["links"] = link_reports
+    result["attachments"] = attachments
+    return result
+
+
+# ----------------------------------------------------------------------------
+# Output / CLI
+# ----------------------------------------------------------------------------
+def print_report(res: dict) -> None:
+    bar = "=" * 64
+    print(bar)
+    for key in ("url", "host", "file", "from", "display_name", "subject"):
+        if res.get(key):
+            print(f"{key.replace('_', ' ').title():<14}: {res[key]}")
+    print(f"{'Risk score':<14}: {res['score']}/100")
+    print(f"{'Verdict':<14}: {res['verdict']}")
+    print("-" * 64)
+    if res["findings"]:
+        for f in sorted(res["findings"], key=lambda x: -x["points"]):
+            print(f"  [+{f['points']:>2}] {f['detail']}")
+    else:
+        print("  No suspicious indicators found.")
+    if res.get("links"):
+        print("-" * 64)
+        print("Links found:")
+        for l in res["links"]:
+            print(f"  ({l['score']:>3}) {l['url'][:90]}")
+    if res.get("attachments"):
+        print("Attachments  :", ", ".join(res["attachments"]))
+    print(bar)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Phishing URL and Email Analyser (offline heuristics)")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    pu = sub.add_parser("url", help="analyse one or more URLs")
+    pu.add_argument("urls", nargs="+")
+    pe = sub.add_parser("email", help="analyse one or more .eml files")
+    pe.add_argument("files", nargs="+")
+    for p in (pu, pe):
+        p.add_argument("--json", action="store_true", help="output JSON")
+    args = ap.parse_args()
+
+    results = []
+    if args.mode == "url":
+        results = [analyse_url(u) for u in args.urls]
+    else:
+        for f in args.files:
+            try:
+                results.append(analyse_email(f))
+            except OSError as exc:
+                print(f"Cannot read {f}: {exc}", file=sys.stderr)
+                return 1
+
+    if args.json:
+        print(json.dumps(results if len(results) > 1 else results[0], indent=2))
+    else:
+        for res in results:
+            print_report(res)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
